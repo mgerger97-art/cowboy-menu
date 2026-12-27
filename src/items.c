@@ -1,5 +1,6 @@
 // finds two extra natives in memory and watches the satchel for eaten items
-#include <orbis/libkernel.h>
+#include <GoldHEN/Common.h>
+#include <stdio.h>
 #include <string.h>
 #include "offsets.h"
 #include "natives.h"
@@ -14,25 +15,39 @@
 extern uint64_t g_base;
 uint64_t g_off_item_count, g_off_playing;    // 0 = not found
 
+// writes each step to a file, so a crash shows where it happened
+void items_log(const char *msg, uint64_t a, uint64_t b) {
+    FILE *f = fopen("/data/GoldHEN/needs.log", "a");
+    if (!f) return;
+    fprintf(f, "%s %llx %llx\n", msg, (unsigned long long)a, (unsigned long long)b);
+    fclose(f);
+}
+
 // same pattern offsets.h was built from: mov rcx,<hash> ; lea rdx,[rip+disp]
+// memory is read through GoldHEN, which returns an error where a direct read would crash
 void items_resolve(void) {
-    OrbisKernelVirtualQueryInfo info;
-    memset(&info, 0, sizeof info);
-    if (sceKernelVirtualQuery((void *)(g_base + OFF_GET_FRAME_COUNT), 0, &info, sizeof info) != 0) return;
-    const uint8_t *p = (const uint8_t *)info.start_addr;
-    const uint8_t *end = (const uint8_t *)info.end_addr - 17;
+    static uint8_t buf[0x10000];
     uint64_t check = 0, count = 0, playing = 0;
-    for (; p < end; p++) {
-        if (p[0] != 0x48 || p[1] != 0xB9 || p[10] != 0x48 || p[11] != 0x8D || p[12] != 0x15) continue;
-        uint64_t hash;
-        int32_t disp;
-        memcpy(&hash, p + 2, 8);
-        memcpy(&disp, p + 13, 4);
-        uint64_t off = (uint64_t)(p + 17 + disp) - g_base;
-        if (hash == HASH_FRAME_COUNT) check = off;
-        if (hash == HASH_ITEM_COUNT) count = off;
-        if (hash == HASH_PLAYING) playing = off;
+    items_log("scan start", g_base, 0);
+    for (uint64_t at = 0; at < 0x6000000; at += sizeof buf - 16) {
+        struct proc_rw rw = { g_base + at, buf, sizeof buf, 0 };
+        if (sys_sdk_proc_rw(&rw) != 0) continue;
+        for (size_t i = 0; i + 17 <= sizeof buf; i++) {
+            const uint8_t *p = buf + i;
+            if (p[0] != 0x48 || p[1] != 0xB9 || p[10] != 0x48 || p[11] != 0x8D || p[12] != 0x15) continue;
+            uint64_t hash;
+            int32_t disp;
+            memcpy(&hash, p + 2, 8);
+            memcpy(&disp, p + 13, 4);
+            uint64_t off = at + i + 17 + (int64_t)disp;
+            if (hash == HASH_FRAME_COUNT) check = off;
+            if (hash == HASH_ITEM_COUNT) count = off;
+            if (hash == HASH_PLAYING) playing = off;
+        }
+        if (check && count && playing) break;
     }
+    items_log("scan found check/count", check, count);
+    items_log("scan found anim", playing, 0);
     if (check != OFF_GET_FRAME_COUNT) return;    // scan cannot be trusted
     g_off_item_count = count;
     g_off_playing = playing;
@@ -64,6 +79,7 @@ const FoodItem *items_poll(uint64_t ped) {
         for (int i = 0; i < FOOD_COUNT; i++) { count[i] = -1; hash[i] = joaat(FOOD[i].name); }
         next = 0;
         ready = 1;
+        items_log("item check start", ped, 0);
     }
     if (!ready) return 0;
     const FoodItem *used = 0;

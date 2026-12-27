@@ -24,6 +24,7 @@ static float s_x, s_y;      // centre of the gauge being drawn
 
 extern uint64_t g_off_item_count, g_off_playing;
 const FoodItem *items_poll(uint64_t ped);
+void items_resolve(void);
 
 static uint64_t s_lock;          // microseconds left of the vomit lock
 static uint64_t s_warn;          // how long the warning stays on screen
@@ -226,6 +227,7 @@ static void eat(void)    { if (locked()) return; add(HUNGER, 40); ui_notify("You
 static void drink(void)  { if (locked()) return; add(THIRST, 40); ui_notify("You drank"); }
 static void test_vomit(void) { throw_up(); }
 static void status(void) {
+    if (!g_off_item_count && !g_off_playing) items_resolve();
     ui_notify(g_off_item_count && g_off_playing ? "Item and vomit detection: ON"
                                                 : "Detection NOT available");
 }
@@ -239,5 +241,5 @@ void needs_page(void) {
     ui_action("Sleep", rest);
     ui_action("Use toilet", toilet);
     ui_action("Test vomit", test_vomit);
-    ui_action("Detection status", status);
+    ui_action("Enable detection", status);
 }
