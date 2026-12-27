@@ -14,6 +14,7 @@
 
 extern uint64_t g_base;
 uint64_t g_off_item_count, g_off_playing;    // 0 = not found
+uint64_t g_off_cine, g_off_control, g_off_faded;
 
 // writes each step to a file, so a crash shows where it happened
 void items_log(const char *msg, uint64_t a, uint64_t b) {
@@ -27,7 +28,7 @@ void items_log(const char *msg, uint64_t a, uint64_t b) {
 // memory is read through GoldHEN, which returns an error where a direct read would crash
 void items_resolve(void) {
     static uint8_t buf[0x10000];
-    uint64_t check = 0, count = 0, playing = 0;
+    uint64_t check = 0, count = 0, playing = 0, cine = 0, control = 0, faded = 0;
     items_log("scan start", g_base, 0);
     for (uint64_t at = 0; at < 0x6000000; at += sizeof buf - 16) {
         struct proc_rw rw = { g_base + at, buf, sizeof buf, 0 };
@@ -43,14 +44,21 @@ void items_resolve(void) {
             if (hash == HASH_FRAME_COUNT) check = off;
             if (hash == HASH_ITEM_COUNT) count = off;
             if (hash == HASH_PLAYING) playing = off;
+            if (hash == 0xBF7C780731AADBF8ULL) cine = off;       // IS_CINEMATIC_CAM_RENDERING
+            if (hash == 0x7964097FCE4C244BULL) control = off;    // IS_PLAYER_CONTROL_ON
+            if (hash == 0xF5472C80DF2FF847ULL) faded = off;      // IS_SCREEN_FADED_OUT
         }
-        if (check && count && playing) break;
+        if (check && count && playing && cine && control && faded) break;
     }
     items_log("scan found check/count", check, count);
-    items_log("scan found anim", playing, 0);
+    items_log("scan found anim/cine", playing, cine);
+    items_log("scan found control/fade", control, faded);
     if (check != OFF_GET_FRAME_COUNT) return;    // scan cannot be trusted
     g_off_item_count = count;
     g_off_playing = playing;
+    g_off_cine = cine;
+    g_off_control = control;
+    g_off_faded = faded;
 }
 
 static uint32_t joaat(const char *s) {

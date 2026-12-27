@@ -23,15 +23,15 @@ static float s_x, s_y;      // centre of the gauge being drawn
 #define LOCK_US 45000000ULL      // no food or drink after vomiting
 
 extern uint64_t g_off_item_count, g_off_playing;
+extern uint64_t g_off_cine, g_off_control, g_off_faded;
 const FoodItem *items_poll(uint64_t ped);
 void items_resolve(void);
 
 static uint64_t s_lock;          // microseconds left of the vomit lock
 static uint64_t s_warn;          // how long the warning stays on screen
 static uint64_t s_info;          // how long the "you ate" line stays
-static uint64_t s_item_quiet;    // ignore core gains right after an item
-static uint64_t s_core_wait;     // campfire meals: core gain waiting to be counted
-static int s_core_pool;
+static uint64_t s_meal_wait;     // one campfire meal is counted once
+static int s_meal = 45;          // points of the last meat put on the fire
 static char s_text[96];
 
 static uint64_t fbit(float f) {
@@ -126,72 +126,117 @@ static void throw_up(void) {
     if (s_value[HUNGER] > 10) s_value[HUNGER] = 10;
     if (s_value[THIRST] > 15) s_value[THIRST] = 15;
     s_lock = LOCK_US;
-    s_core_pool = 0;
 }
 
-static void vomit_check(uint64_t ped) {
-    static int frame, was;
-    if (!g_off_playing || ++frame % 15) return;
-    int now = 0;
-    for (int i = 0; i < VOMIT_COUNT && !now; i++) {
-        uint64_t a[4] = { ped, (uint64_t)(uintptr_t)VOMIT[i][0], (uint64_t)(uintptr_t)VOMIT[i][1], 3 };
-        now = (uint32_t)nat_call(g_base, g_off_playing, a, 4) & 0xff;
-    }
-    if (now && !was) throw_up();
-    if (now) s_lock = LOCK_US;          // the 45 seconds start when vomiting ends
-    was = now;
+static int playing(uint64_t ped, const char *const *anim) {
+    uint64_t a[4] = { ped, (uint64_t)(uintptr_t)anim[0], (uint64_t)(uintptr_t)anim[1], 3 };
+    return (uint32_t)nat_call(g_base, g_off_playing, a, 4) & 0xff;
 }
 
-// satchel items are recognised by name. meals eaten straight from the campfire
-// never enter the satchel, so those are still measured by how much the cores rise.
-static void food_check(uint64_t ped, uint64_t dt) {
-    static uint64_t last_ped;
-    static int prev[3];
-    int gain[3];
-    for (int i = 0; i < 3; i++) {
-        int now = core_value(ped, i);
-        gain[i] = (ped == last_ped && now > prev[i]) ? now - prev[i] : 0;
-        prev[i] = now;
+// checks a few animations per frame; "active" lasts until a full round finds nothing
+static void anim_check(uint64_t ped) {
+    static int next, seen_vomit, seen_meal, vomiting, eating;
+    if (!g_off_playing) return;
+    for (int k = 0; k < 8; k++) {
+        if (next < VOMIT_COUNT) seen_vomit |= playing(ped, VOMIT[next]);
+        else seen_meal |= playing(ped, MEAL[next - VOMIT_COUNT]);
+        if (++next == VOMIT_COUNT + MEAL_COUNT) {
+            if (seen_vomit && !vomiting) throw_up();
+            vomiting = seen_vomit;
+            if (seen_meal && !eating && !s_meal_wait && !locked()) {
+                add(HUNGER, s_meal);
+                s_meal_wait = 20000000;
+                snprintf(s_text, sizeof s_text, "campfire meal  hunger +%d", s_meal);
+                s_info = 3000000;
+            }
+            eating = seen_meal;
+            next = seen_vomit = seen_meal = 0;
+            break;
+        }
     }
-    last_ped = ped;
+    if (vomiting) s_lock = LOCK_US;      // the 45 seconds start when vomiting ends
+}
 
+static void food_check(uint64_t ped) {
     const FoodItem *f = items_poll(ped);
-    if (f) {
-        s_item_quiet = 6000000;
-        s_core_pool = 0;
-        if (locked()) return;
-        add(HUNGER, f->hunger);
-        add(THIRST, f->thirst);
-        snprintf(s_text, sizeof s_text, "%s  hunger +%d  thirst +%d",
-                 f->name + 11, f->hunger, f->thirst);      // + 11 skips "CONSUMABLE_"
-        s_info = 3000000;
-        return;
+    if (!f) return;
+    if (f->name[0] == 'P') { s_meal = f->hunger; return; }    // raw meat, not eaten yet
+    if (locked()) return;
+    add(HUNGER, f->hunger);
+    add(THIRST, f->thirst);
+    snprintf(s_text, sizeof s_text, "%s  hunger +%d  thirst +%d",
+             f->name + 11, f->hunger, f->thirst);      // + 11 skips "CONSUMABLE_"
+    s_info = 3000000;
+}
+
+static void player_coords(uint64_t ped, float *x, float *y) {
+    uint64_t ret[4] = { 0 };                 // the game writes a whole vector here
+    uint64_t args[4] = { ped, 1, 1, 0 };
+    NativeCtx ctx = { ret, 3, 0, args };
+    ((native_fn)(g_base + OFF_GET_ENTITY_COORDS))(&ctx);
+    memcpy(x, &ret[0], 4);
+    memcpy(y, &ret[1], 4);
+}
+
+// sleeping = the clock jumps forward while the player stays in the same place
+static void sleep_check(uint64_t ped, uint64_t dt) {
+    enum { N = 30 };                         // seconds of history
+    static int hour[N], pos, filled;
+    static float px_[N], py_[N];
+    static uint64_t acc;
+    acc += dt;
+    if (acc < 1000000) return;
+    acc = 0;
+    int now = (int)(uint32_t)nat_call(g_base, OFF_GET_CLOCK_HOURS, 0, 0);
+    float x, y;
+    player_coords(ped, &x, &y);
+    if (filled) {
+        int old = filled < N ? 0 : pos;
+        int passed = (now - hour[old] + 24) % 24;
+        float dx = x - px_[old], dy = y - py_[old];
+        if (passed >= 2 && dx * dx + dy * dy < 900.0f) {     // moved less than 30 m
+            add(SLEEP, passed * 100 / 8);                    // 8 hours = fully rested
+            snprintf(s_text, sizeof s_text, "slept %d hours  rest +%d", passed, passed * 100 / 8);
+            s_info = 3000000;
+            filled = pos = 0;
+        }
     }
-    if ((gain[0] || gain[1]) && !s_item_quiet) {
-        s_core_pool += gain[0] + gain[1] + gain[2];
-        s_core_wait = 4000000;
-    } else if (s_core_pool && !s_core_wait) {
-        if (!locked()) add(HUNGER, s_core_pool / 4);
-        s_core_pool = 0;
-    }
+    hour[pos] = now; px_[pos] = x; py_[pos] = y;
+    pos = (pos + 1) % N;
+    if (filled < N) filled++;
+}
+
+static int yes(uint64_t off) {
+    uint64_t player = 0;
+    return off && ((uint32_t)nat_call(g_base, off, &player, 1) & 0xff);
+}
+
+// cinematic camera, cutscenes and black screens
+static int hud_hidden(void) {
+    return yes(g_off_cine) || yes(g_off_faded) || (g_off_control && !yes(g_off_control));
 }
 
 void needs_tick(void) {
     static uint64_t last;
+    static uint64_t up;
+    static int scanned;
     uint64_t t = sceKernelGetProcessTime();     // microseconds
     uint64_t dt = last ? t - last : 0;
     last = t;
     if (dt > 500000) dt = 0;                    // pause or loading screen
 
+    up += dt;
+    if (!scanned && up > 15000000) { scanned = 1; items_resolve(); }   // once, 15 s into play
+
     s_lock = less(s_lock, dt);
     s_warn = less(s_warn, dt);
     s_info = less(s_info, dt);
-    s_item_quiet = less(s_item_quiet, dt);
-    s_core_wait = less(s_core_wait, dt);
+    s_meal_wait = less(s_meal_wait, dt);
 
     uint64_t ped = ped_id();
-    vomit_check(ped);
-    food_check(ped, dt);
+    anim_check(ped);
+    food_check(ped);
+    sleep_check(ped, dt);
     for (int n = 0; n < COUNT; n++) {
         uint64_t step = (uint64_t)MINUTES[n] * 60 * 1000000 / 100;
         s_time[n] += dt;
@@ -206,13 +251,14 @@ void needs_tick(void) {
         if (!s_value[HUNGER] || !s_value[THIRST]) drain_core(0);
         if (!s_value[SLEEP] || s_value[TOILET] == 100) drain_core(1);
     }
+
+    if (hud_hidden()) return;
     for (int n = 0; n < COUNT; n++) {
         s_x = POS[n][0];
         s_y = POS[n][1];
         draw_ring(n);
         draw_icon(n);
     }
-
     if (s_warn && s_lock) {
         char msg[96];
         snprintf(msg, sizeof msg, "You threw up! you can't eat and drink for %d seconds",
@@ -227,7 +273,6 @@ static void eat(void)    { if (locked()) return; add(HUNGER, 40); ui_notify("You
 static void drink(void)  { if (locked()) return; add(THIRST, 40); ui_notify("You drank"); }
 static void test_vomit(void) { throw_up(); }
 static void status(void) {
-    if (!g_off_item_count && !g_off_playing) items_resolve();
     ui_notify(g_off_item_count && g_off_playing ? "Item and vomit detection: ON"
                                                 : "Detection NOT available");
 }
@@ -241,5 +286,5 @@ void needs_page(void) {
     ui_action("Sleep", rest);
     ui_action("Use toilet", toilet);
     ui_action("Test vomit", test_vomit);
-    ui_action("Enable detection", status);
+    ui_action("Detection status", status);
 }
