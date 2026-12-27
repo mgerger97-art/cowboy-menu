@@ -225,7 +225,7 @@ void needs_page(void);
 void features_build_root(void) {
   ui_title("Main");
   ui_submenu("Player", player_page);
-  ui_submenu("Ihtiyaclar", needs_page);
+  ui_submenu("Needs", needs_page);
   ui_submenu("Weapon Options", weapon_page);
   ui_submenu("Horse Options", horse_page);
   ui_submenu("Money", money_page);
