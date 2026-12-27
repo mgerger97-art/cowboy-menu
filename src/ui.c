@@ -286,6 +286,11 @@ static void ui_draw(void) {
     }
 }
 
+void ui_hud_text(const char *msg) {
+    ui_draw_rect(0.5f, 0.945f, 0.46f, 0.040f, 0, 0, 0, 200);
+    ui_draw_text(msg, 0.0f, 0.945f - 20 * 0.0004f, 20, "body", "E8D9B8", "CENTER");
+}
+
 // ---- per-frame tick --------------------------------------------------------
 void ui_tick(void) {
     if (!s_open) return;

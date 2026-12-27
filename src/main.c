@@ -25,6 +25,7 @@ typedef void (*get_player_ped_t)(NativeCtx *);
 // per-frame tick on the script thread: the game calls GET_PLAYER_PED constantly, we gate it
 // down to once per rendered frame with GET_FRAME_COUNT, then run input, menu and the toggles.
 void needs_tick(void);
+void items_resolve(void);
 
 static void hk_tick(NativeCtx *ctx) {
     Detour_Stub(&g_detour, get_player_ped_t, ctx);   // let the original fill ctx->ret first
@@ -50,6 +51,7 @@ int32_t module_start(size_t argc, const void *args) {
     ui_set_root(features_build_root);
     config_load();   // restore saved toggles before the first tick
 
+    items_resolve();
     Detour_Construct(&g_detour, DetourMode_x64);
     Detour_DetourFunction(&g_detour, g_base + OFF_GET_PLAYER_PED, (void *)hk_tick);
     g_hooked = 1;

@@ -28,3 +28,6 @@ void ui_scroll_opt_apply(const char *label, int *idx, const char *const *opts, i
 // show a toast for ~2.5s (actions call this for messages like "all weapons given")
 void ui_notify(const char *msg);
 
+
+// one line of text at the bottom of the screen, drawn for this frame
+void ui_hud_text(const char *msg);

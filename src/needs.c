@@ -3,6 +3,9 @@
 #include "offsets.h"
 #include "natives.h"
 #include "ui.h"
+#include <stdio.h>
+#include "items.h"
+#include "vomit.h"
 
 // gauge positions on a 1920x1080 screen (above the core icons)
 enum { HUNGER, SLEEP, THIRST, TOILET, COUNT };
@@ -16,6 +19,19 @@ static int s_value[COUNT] = { 100, 100, 100, 0 };
 static uint64_t s_time[COUNT];
 static uint64_t s_punish;
 static float s_x, s_y;      // centre of the gauge being drawn
+
+#define LOCK_US 45000000ULL      // no food or drink after vomiting
+
+extern uint64_t g_off_item_count, g_off_playing;
+const FoodItem *items_poll(uint64_t ped);
+
+static uint64_t s_lock;          // microseconds left of the vomit lock
+static uint64_t s_warn;          // how long the warning stays on screen
+static uint64_t s_info;          // how long the "you ate" line stays
+static uint64_t s_item_quiet;    // ignore core gains right after an item
+static uint64_t s_core_wait;     // campfire meals: core gain waiting to be counted
+static int s_core_pool;
+static char s_text[96];
 
 static uint64_t fbit(float f) {
     union { float f; uint32_t u; } v;
@@ -96,24 +112,67 @@ static void add(int n, int amount) {
     if (s_value[n] < 0) s_value[n] = 0;
 }
 
-// hunger fill follows how much the food raised the cores:
-// all three fully restored (big game) = +75, half health and stamina (beans) = +25
-static void food_check(void) {
+static uint64_t less(uint64_t v, uint64_t dt) { return v > dt ? v - dt : 0; }
+
+// true = the player may not eat or drink now (and gets warned)
+static int locked(void) {
+    if (!s_lock) return 0;
+    s_warn = 3000000;
+    return 1;
+}
+
+static void throw_up(void) {
+    if (s_value[HUNGER] > 10) s_value[HUNGER] = 10;
+    if (s_value[THIRST] > 15) s_value[THIRST] = 15;
+    s_lock = LOCK_US;
+    s_core_pool = 0;
+}
+
+static void vomit_check(uint64_t ped) {
+    static int frame, was;
+    if (!g_off_playing || ++frame % 15) return;
+    int now = 0;
+    for (int i = 0; i < VOMIT_COUNT && !now; i++) {
+        uint64_t a[4] = { ped, (uint64_t)(uintptr_t)VOMIT[i][0], (uint64_t)(uintptr_t)VOMIT[i][1], 3 };
+        now = (uint32_t)nat_call(g_base, g_off_playing, a, 4) & 0xff;
+    }
+    if (now && !was) throw_up();
+    if (now) s_lock = LOCK_US;          // the 45 seconds start when vomiting ends
+    was = now;
+}
+
+// satchel items are recognised by name. meals eaten straight from the campfire
+// never enter the satchel, so those are still measured by how much the cores rise.
+static void food_check(uint64_t ped, uint64_t dt) {
     static uint64_t last_ped;
     static int prev[3];
-    static int pool;
-    uint64_t ped = ped_id();
-    int now[3], gain[3];
+    int gain[3];
     for (int i = 0; i < 3; i++) {
-        now[i] = core_value(ped, i);
-        gain[i] = (ped == last_ped && now[i] > prev[i]) ? now[i] - prev[i] : 0;
-        prev[i] = now[i];
+        int now = core_value(ped, i);
+        gain[i] = (ped == last_ped && now > prev[i]) ? now - prev[i] : 0;
+        prev[i] = now;
     }
     last_ped = ped;
-    if (!gain[0] && !gain[1]) return;       // dead eye only (tobacco etc.) is not food
-    pool += gain[0] + gain[1] + gain[2];
-    add(HUNGER, pool / 4);
-    pool %= 4;
+
+    const FoodItem *f = items_poll(ped);
+    if (f) {
+        s_item_quiet = 6000000;
+        s_core_pool = 0;
+        if (locked()) return;
+        add(HUNGER, f->hunger);
+        add(THIRST, f->thirst);
+        snprintf(s_text, sizeof s_text, "%s  hunger +%d  thirst +%d",
+                 f->name + 11, f->hunger, f->thirst);      // + 11 skips "CONSUMABLE_"
+        s_info = 3000000;
+        return;
+    }
+    if ((gain[0] || gain[1]) && !s_item_quiet) {
+        s_core_pool += gain[0] + gain[1] + gain[2];
+        s_core_wait = 4000000;
+    } else if (s_core_pool && !s_core_wait) {
+        if (!locked()) add(HUNGER, s_core_pool / 4);
+        s_core_pool = 0;
+    }
 }
 
 void needs_tick(void) {
@@ -123,7 +182,15 @@ void needs_tick(void) {
     last = t;
     if (dt > 500000) dt = 0;                    // pause or loading screen
 
-    food_check();
+    s_lock = less(s_lock, dt);
+    s_warn = less(s_warn, dt);
+    s_info = less(s_info, dt);
+    s_item_quiet = less(s_item_quiet, dt);
+    s_core_wait = less(s_core_wait, dt);
+
+    uint64_t ped = ped_id();
+    vomit_check(ped);
+    food_check(ped, dt);
     for (int n = 0; n < COUNT; n++) {
         uint64_t step = (uint64_t)MINUTES[n] * 60 * 1000000 / 100;
         s_time[n] += dt;
@@ -144,10 +211,24 @@ void needs_tick(void) {
         draw_ring(n);
         draw_icon(n);
     }
+
+    if (s_warn && s_lock) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "You threw up! you can't eat and drink for %d seconds",
+                 (int)((s_lock + 999999) / 1000000));
+        ui_hud_text(msg);
+    } else if (s_info) {
+        ui_hud_text(s_text);
+    }
 }
 
-static void eat(void)    { add(HUNGER, 40);  ui_notify("You ate"); }
-static void drink(void)  { add(THIRST, 40);  ui_notify("You drank"); }
+static void eat(void)    { if (locked()) return; add(HUNGER, 40); ui_notify("You ate"); }
+static void drink(void)  { if (locked()) return; add(THIRST, 40); ui_notify("You drank"); }
+static void test_vomit(void) { throw_up(); }
+static void status(void) {
+    ui_notify(g_off_item_count && g_off_playing ? "Item and vomit detection: ON"
+                                                : "Detection NOT available");
+}
 static void rest(void)   { add(SLEEP, 100);  ui_notify("You feel rested"); }
 static void toilet(void) { add(TOILET, -100); ui_notify("You feel relieved"); }
 
@@ -157,4 +238,6 @@ void needs_page(void) {
     ui_action("Drink water", drink);
     ui_action("Sleep", rest);
     ui_action("Use toilet", toilet);
+    ui_action("Test vomit", test_vomit);
+    ui_action("Detection status", status);
 }
